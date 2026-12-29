@@ -20,7 +20,6 @@ permissions:
   packages: write
 
 env:
-  IMAGE_NAME: ${{ github.repository }}/gcc-toolchain
   ARCHIVE_NAME: gcc-${{ github.event.inputs.gcc_version || '16.2.0' }}-ubuntu24.04-x86_64-aarch64.tar.zst
 
 jobs:
@@ -40,6 +39,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Lowercase repository name for GHCR
+        id: repo
+        run: echo "name=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Free disk space on runner
         uses: jlumbroso/free-disk-space@main
@@ -69,8 +72,8 @@ jobs:
           file: ./Dockerfile
           target: ${{ matrix.stage }}
           push: false
-          cache-from: type=registry,ref=ghcr.io/${{ env.IMAGE_NAME }}:cache-${{ matrix.stage }}
-          cache-to: type=registry,ref=ghcr.io/${{ env.IMAGE_NAME }}:cache-${{ matrix.stage }},mode=max
+          cache-from: type=registry,ref=ghcr.io/${{ steps.repo.outputs.name }}/gcc-toolchain:cache-${{ matrix.stage }}
+          cache-to: type=registry,ref=ghcr.io/${{ steps.repo.outputs.name }}/gcc-toolchain:cache-${{ matrix.stage }},mode=max
 
   # ---------------------------------------------------------------------------
   # 2. Merge final image, run x86_64 + aarch64 QEMU tests, pack & release
@@ -83,6 +86,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Lowercase repository name for GHCR
+        id: repo
+        run: echo "name=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Free disk space on runner
         uses: jlumbroso/free-disk-space@main
@@ -114,8 +121,8 @@ jobs:
           load: true
           tags: gcc-16.2.0-builder:latest
           cache-from: |
-            type=registry,ref=ghcr.io/${{ env.IMAGE_NAME }}:cache-build-x86_64
-            type=registry,ref=ghcr.io/${{ env.IMAGE_NAME }}:cache-build-aarch64
+            type=registry,ref=ghcr.io/${{ steps.repo.outputs.name }}/gcc-toolchain:cache-build-x86_64
+            type=registry,ref=ghcr.io/${{ steps.repo.outputs.name }}/gcc-toolchain:cache-build-aarch64
 
       - name: Verify x86_64 and aarch64 toolchains (including QEMU execution)
         run: |
