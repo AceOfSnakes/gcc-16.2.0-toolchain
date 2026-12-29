@@ -1,0 +1,166 @@
+name: Build and Release GCC 16.2.0 Toolchain
+
+on:
+  workflow_dispatch:
+    inputs:
+      gcc_version:
+        description: 'GCC version'
+        required: true
+        default: '16.2.0'
+      release_tag:
+        description: 'GitHub Release tag'
+        required: true
+        default: 'gcc-16.2.0'
+  push:
+    tags:
+      - 'gcc-*'
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  IMAGE_NAME: ${{ github.repository }}/gcc-toolchain
+  ARCHIVE_NAME: gcc-${{ github.event.inputs.gcc_version || '16.2.0' }}-ubuntu24.04-x86_64-aarch64.tar.zst
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Build native x86_64 and cross aarch64 stages in parallel across 2 runners
+  # ---------------------------------------------------------------------------
+  build-targets:
+    name: Build ${{ matrix.stage }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        stage:
+          - build-x86_64
+          - build-aarch64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and cache ${{ matrix.stage }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: ${{ matrix.stage }}
+          push: false
+          cache-from: type=registry,ref=ghcr.io/${{ env.IMAGE_NAME }}:cache-${{ matrix.stage }}
+          cache-to: type=registry,ref=ghcr.io/${{ env.IMAGE_NAME }}:cache-${{ matrix.stage }},mode=max
+
+  # ---------------------------------------------------------------------------
+  # 2. Merge final image, run x86_64 + aarch64 QEMU tests, pack & release
+  # ---------------------------------------------------------------------------
+  verify-and-release:
+    name: Verify, Package & Release
+    needs: build-targets
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Assemble final image from cached stages
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: final
+          load: true
+          tags: gcc-16.2.0-builder:latest
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ env.IMAGE_NAME }}:cache-build-x86_64
+            type=registry,ref=ghcr.io/${{ env.IMAGE_NAME }}:cache-build-aarch64
+
+      - name: Verify x86_64 and aarch64 toolchains (including QEMU execution)
+        run: |
+          docker run --rm gcc-16.2.0-builder:latest bash -c '
+            set -e
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends qemu-user file > /dev/null
+
+            cat << "EOF" > /tmp/test.cpp
+          #include <iostream>
+          #include <vector>
+          #include <numeric>
+
+          int main() {
+              std::vector<int> v = {1, 2, 3, 4, 5};
+              int sum = std::accumulate(v.begin(), v.end(), 0);
+          #if defined(__x86_64__)
+              const char* arch = "x86_64";
+          #elif defined(__aarch64__)
+              const char* arch = "aarch64";
+          #else
+              const char* arch = "unknown";
+          #endif
+              std::cout << "Arch: " << arch << " | GCC: " << __VERSION__ << " | Sum: " << sum << "
+";
+              return 0;
+          }
+          EOF
+
+            echo "=== 1. Native x86_64 C++23 Test ==="
+            x86_64-linux-gnu-g++-16.2.0 --version
+            x86_64-linux-gnu-g++-16.2.0 -O2 -std=c++23 /tmp/test.cpp -o /tmp/test_x86_64
+            file /tmp/test_x86_64
+            /tmp/test_x86_64
+
+            echo "=== 2. Cross aarch64 C++23 Test (QEMU) ==="
+            aarch64-linux-gnu-g++-16.2.0 --version
+            aarch64-linux-gnu-g++-16.2.0 -O2 -std=c++23 /tmp/test.cpp -o /tmp/test_aarch64
+            file /tmp/test_aarch64
+            qemu-aarch64 -L /usr/aarch64-linux-gnu               -E LD_LIBRARY_PATH=/usr/local/aarch64-linux-gnu/aarch64-linux-gnu/lib64               /tmp/test_aarch64
+          '
+
+      - name: Export toolchains and create symlink-preserving .tar.zst archive
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zstd > /dev/null
+          mkdir -p "${{ runner.temp }}/export"
+          docker run --rm -v "${{ runner.temp }}/export:/export" gcc-16.2.0-builder:latest             cp -a /usr/local/x86_64-linux-gnu /usr/local/aarch64-linux-gnu /export/
+          ls -la "${{ runner.temp }}/export"
+          tar --zstd -cf "${{ env.ARCHIVE_NAME }}" -C "${{ runner.temp }}/export" x86_64-linux-gnu aarch64-linux-gnu
+          sha256sum "${{ env.ARCHIVE_NAME }}" > "${{ env.ARCHIVE_NAME }}.sha256"
+          ls -lh "${{ env.ARCHIVE_NAME }}" "${{ env.ARCHIVE_NAME }}.sha256"
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.release_tag || 'gcc-16.2.0' }}
+          name: GCC ${{ github.event.inputs.gcc_version || '16.2.0' }} Toolchain (Ubuntu 24.04 x86_64 & aarch64)
+          generate_release_notes: true
+          files: |
+            ${{ env.ARCHIVE_NAME }}
+            ${{ env.ARCHIVE_NAME }}.sha256
