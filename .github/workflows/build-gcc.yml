@@ -1,33 +1,54 @@
-name: Build and Release GCC 16.2.0 Toolchain
+name: Build and Release GCC Toolchain
 
 on:
+  push:
+    tags:
+      - 'gcc-[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       gcc_version:
-        description: 'GCC version'
+        description: 'GCC version to build (e.g., 16.1.0 or 16.2.0)'
         required: true
         default: '16.2.0'
-      release_tag:
-        description: 'GitHub Release tag'
-        required: true
-        default: 'gcc-16.2.0'
-  push:
-    tags:
-      - 'gcc-*'
 
 permissions:
   contents: write
   packages: write
 
-env:
-  ARCHIVE_NAME: gcc-${{ github.event.inputs.gcc_version || '16.2.0' }}-ubuntu24.04-x86_64-aarch64.tar.zst
-
 jobs:
+  # ---------------------------------------------------------------------------
+  # 0. Resolve GCC version from pushed tag (e.g. gcc-16.1.0 -> 16.1.0) or input
+  # ---------------------------------------------------------------------------
+  resolve-version:
+    name: Resolve GCC Version
+    runs-on: ubuntu-24.04
+    outputs:
+      gcc_version: ${{ steps.meta.outputs.gcc_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      repo_lower: ${{ steps.meta.outputs.repo_lower }}
+    steps:
+      - name: Extract version and lowercase repository name
+        id: meta
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+            VER="${TAG#gcc-}"
+          else
+            VER="${{ github.event.inputs.gcc_version }}"
+            TAG="gcc-${VER}"
+          fi
+          REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "gcc_version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "repo_lower=${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved GCC_VERSION=${VER}, RELEASE_TAG=${TAG}"
+
   # ---------------------------------------------------------------------------
   # 1. Build native x86_64 and cross aarch64 stages in parallel across 2 runners
   # ---------------------------------------------------------------------------
   build-targets:
-    name: Build ${{ matrix.stage }}
+    name: Build GCC ${{ needs.resolve-version.outputs.gcc_version }} (${{ matrix.stage }})
+    needs: resolve-version
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -39,10 +60,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-
-      - name: Lowercase repository name for GHCR
-        id: repo
-        run: echo "name=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Free disk space on runner
         uses: jlumbroso/free-disk-space@main
@@ -72,24 +89,26 @@ jobs:
           file: ./Dockerfile
           target: ${{ matrix.stage }}
           push: false
-          cache-from: type=registry,ref=ghcr.io/${{ steps.repo.outputs.name }}/gcc-toolchain:cache-${{ matrix.stage }}
-          cache-to: type=registry,ref=ghcr.io/${{ steps.repo.outputs.name }}/gcc-toolchain:cache-${{ matrix.stage }},mode=max
+          build-args: |
+            GCC_VERSION=${{ needs.resolve-version.outputs.gcc_version }}
+          cache-from: type=registry,ref=ghcr.io/${{ needs.resolve-version.outputs.repo_lower }}/gcc-toolchain:cache-${{ needs.resolve-version.outputs.gcc_version }}-${{ matrix.stage }}
+          cache-to: type=registry,ref=ghcr.io/${{ needs.resolve-version.outputs.repo_lower }}/gcc-toolchain:cache-${{ needs.resolve-version.outputs.gcc_version }}-${{ matrix.stage }},mode=max
 
   # ---------------------------------------------------------------------------
-  # 2. Merge final image, run x86_64 + aarch64 QEMU tests, pack & release
+  # 2. Merge final image, run x86_64 + aarch64 QEMU tests, pack .tar.zst + .deb, and release
   # ---------------------------------------------------------------------------
   verify-and-release:
-    name: Verify, Package & Release
-    needs: build-targets
+    name: Verify, Package & Release GCC ${{ needs.resolve-version.outputs.gcc_version }}
+    needs: [resolve-version, build-targets]
     runs-on: ubuntu-24.04
+    env:
+      GCC_VERSION: ${{ needs.resolve-version.outputs.gcc_version }}
+      RELEASE_TAG: ${{ needs.resolve-version.outputs.release_tag }}
+      REPO_LOWER: ${{ needs.resolve-version.outputs.repo_lower }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-
-      - name: Lowercase repository name for GHCR
-        id: repo
-        run: echo "name=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Free disk space on runner
         uses: jlumbroso/free-disk-space@main
@@ -119,48 +138,60 @@ jobs:
           file: ./Dockerfile
           target: final
           load: true
-          tags: gcc-16.2.0-builder:latest
+          tags: gcc-${{ env.GCC_VERSION }}-builder:latest
+          build-args: |
+            GCC_VERSION=${{ env.GCC_VERSION }}
           cache-from: |
-            type=registry,ref=ghcr.io/${{ steps.repo.outputs.name }}/gcc-toolchain:cache-build-x86_64
-            type=registry,ref=ghcr.io/${{ steps.repo.outputs.name }}/gcc-toolchain:cache-build-aarch64
+            type=registry,ref=ghcr.io/${{ env.REPO_LOWER }}/gcc-toolchain:cache-${{ env.GCC_VERSION }}-build-x86_64
+            type=registry,ref=ghcr.io/${{ env.REPO_LOWER }}/gcc-toolchain:cache-${{ env.GCC_VERSION }}-build-aarch64
 
       - name: Verify x86_64 and aarch64 toolchains (including QEMU execution)
         run: |
-          docker run --rm gcc-16.2.0-builder:latest bash -c '
+          docker run --rm "gcc-${GCC_VERSION}-builder:latest" bash -c '
             set -e
             apt-get update -qq && apt-get install -y -qq --no-install-recommends qemu-user file > /dev/null
 
             printf "#include <iostream>\n#include <vector>\n#include <numeric>\nint main() {\n  std::vector<int> v = {1, 2, 3, 4, 5};\n  int sum = std::accumulate(v.begin(), v.end(), 0);\n#if defined(__x86_64__)\n  const char* arch = \"x86_64\";\n#elif defined(__aarch64__)\n  const char* arch = \"aarch64\";\n#else\n  const char* arch = \"unknown\";\n#endif\n  std::cout << \"Arch: \" << arch << \" | GCC: \" << __VERSION__ << \" | Sum: \" << sum << std::endl;\n  return 0;\n}\n" > /tmp/test.cpp
 
-            echo "=== 1. Native x86_64 C++23 Test ==="
-            x86_64-linux-gnu-g++-16.2.0 --version
-            x86_64-linux-gnu-g++-16.2.0 -O2 -std=c++23 /tmp/test.cpp -o /tmp/test_x86_64
+            echo "=== 1. Native x86_64 C++23 Test (${GCC_VERSION}) ==="
+            "x86_64-linux-gnu-g++-${GCC_VERSION}" --version
+            "x86_64-linux-gnu-g++-${GCC_VERSION}" -O2 -std=c++23 /tmp/test.cpp -o /tmp/test_x86_64
             file /tmp/test_x86_64
             /tmp/test_x86_64
 
-            echo "=== 2. Cross aarch64 C++23 Test (QEMU) ==="
-            aarch64-linux-gnu-g++-16.2.0 --version
-            aarch64-linux-gnu-g++-16.2.0 -O2 -std=c++23 /tmp/test.cpp -o /tmp/test_aarch64
+            echo "=== 2. Cross aarch64 C++23 Test (QEMU, ${GCC_VERSION}) ==="
+            "aarch64-linux-gnu-g++-${GCC_VERSION}" --version
+            "aarch64-linux-gnu-g++-${GCC_VERSION}" -O2 -std=c++23 /tmp/test.cpp -o /tmp/test_aarch64
             file /tmp/test_aarch64
-            qemu-aarch64 -L /usr/aarch64-linux-gnu               -E LD_LIBRARY_PATH=/usr/local/aarch64-linux-gnu/aarch64-linux-gnu/lib64               /tmp/test_aarch64
+            qemu-aarch64 -L /usr/aarch64-linux-gnu \
+              -E LD_LIBRARY_PATH="/usr/local/gcc-${GCC_VERSION}/aarch64-linux-gnu/aarch64-linux-gnu/lib64" \
+              /tmp/test_aarch64
           '
 
-      - name: Export toolchains and create symlink-preserving .tar.zst archive
+      - name: Export toolchains, create .tar.zst archive, and build .deb package
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zstd > /dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zstd dpkg-dev > /dev/null
           mkdir -p "${{ runner.temp }}/export"
-          docker run --rm -v "${{ runner.temp }}/export:/export" gcc-16.2.0-builder:latest             cp -a /usr/local/x86_64-linux-gnu /usr/local/aarch64-linux-gnu /export/
-          ls -la "${{ runner.temp }}/export"
-          tar --zstd -cf "${{ env.ARCHIVE_NAME }}" -C "${{ runner.temp }}/export" x86_64-linux-gnu aarch64-linux-gnu
-          sha256sum "${{ env.ARCHIVE_NAME }}" > "${{ env.ARCHIVE_NAME }}.sha256"
-          ls -lh "${{ env.ARCHIVE_NAME }}" "${{ env.ARCHIVE_NAME }}.sha256"
+          docker run --rm -v "${{ runner.temp }}/export:/export" "gcc-${GCC_VERSION}-builder:latest" \
+            cp -a "/usr/local/gcc-${GCC_VERSION}" /export/
+
+          ARCHIVE_NAME="gcc-${GCC_VERSION}-ubuntu24.04-x86_64-aarch64.tar.zst"
+          tar --zstd -cf "${ARCHIVE_NAME}" -C "${{ runner.temp }}/export" "gcc-${GCC_VERSION}"
+          sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
+
+          chmod +x ./build-deb.sh
+          ./build-deb.sh "${GCC_VERSION}" "${GCC_VERSION}-1" "${ARCHIVE_NAME}"
+
+          ls -lh "${ARCHIVE_NAME}" "${ARCHIVE_NAME}.sha256" "gcc-${GCC_VERSION}-toolchain_${GCC_VERSION}-1_amd64.deb" "gcc-${GCC_VERSION}-toolchain_${GCC_VERSION}-1_amd64.deb.sha256"
 
       - name: Upload GitHub Release assets
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.release_tag || 'gcc-16.2.0' }}
-          name: GCC ${{ github.event.inputs.gcc_version || '16.2.0' }} Toolchain (Ubuntu 24.04 x86_64 & aarch64)
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: GCC ${{ env.GCC_VERSION }} Toolchain (Ubuntu 24.04 x86_64 & aarch64)
           generate_release_notes: true
           files: |
-            ${{ env.ARCHIVE_NAME }}
-            ${{ env.ARCHIVE_NAME }}.sha256
+            gcc-${{ env.GCC_VERSION }}-ubuntu24.04-x86_64-aarch64.tar.zst
+            gcc-${{ env.GCC_VERSION }}-ubuntu24.04-x86_64-aarch64.tar.zst.sha256
+            gcc-${{ env.GCC_VERSION }}-toolchain_${{ env.GCC_VERSION }}-1_amd64.deb
+            gcc-${{ env.GCC_VERSION }}-toolchain_${{ env.GCC_VERSION }}-1_amd64.deb.sha256
