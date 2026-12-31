@@ -10,6 +10,11 @@ on:
         description: 'GCC version to build (e.g., 16.1.0 or 16.2.0)'
         required: true
         default: '16.2.0'
+      no_cache:
+        description: 'Force full rebuild without registry cache'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -89,6 +94,7 @@ jobs:
           file: ./Dockerfile
           target: ${{ matrix.stage }}
           push: false
+          no-cache: ${{ github.event.inputs.no_cache == 'true' }}
           build-args: |
             GCC_VERSION=${{ needs.resolve-version.outputs.gcc_version }}
           cache-from: type=registry,ref=ghcr.io/${{ needs.resolve-version.outputs.repo_lower }}/gcc-toolchain:cache-${{ needs.resolve-version.outputs.gcc_version }}-${{ matrix.stage }}
@@ -160,6 +166,7 @@ jobs:
           file: ./Dockerfile
           target: final
           push: true
+          no-cache: ${{ github.event.inputs.no_cache == 'true' }}
           tags: ${{ steps.latest_check.outputs.docker_tags }}
           build-args: |
             GCC_VERSION=${{ env.GCC_VERSION }}
@@ -211,7 +218,6 @@ jobs:
 
           ls -lh "${ARCHIVE_NAME}" "${ARCHIVE_NAME}.sha256" "gcc-${GCC_VERSION}-toolchain_${GCC_VERSION}-1_amd64.deb" "gcc-${GCC_VERSION}-toolchain_${GCC_VERSION}-1_amd64.deb.sha256"
 
-
       - name: Upload GitHub Release assets
         uses: softprops/action-gh-release@v3
         with:
@@ -233,7 +239,7 @@ jobs:
             ### Option 1: Docker / CI Base Image (`ghcr.io`)
             Pull the ready-to-use multi-arch build container directly (includes both `x86_64` and `aarch64` toolchains and cross-sysroots):
             ```bash
-            docker pull ghcr.io${{ env.REPO_LOWER }}:${{ env.GCC_VERSION }}
+            docker pull ghcr.io/${{ env.REPO_LOWER }}:${{ env.GCC_VERSION }}
             ```
             Or use it in a `Dockerfile`:
             ```dockerfile
@@ -256,24 +262,7 @@ jobs:
             sudo tar --zstd -xf gcc-${{ env.GCC_VERSION }}-ubuntu24.04-x86_64-aarch64.tar.zst -C /usr/local
             echo "/usr/local/gcc-${{ env.GCC_VERSION }}/x86_64-linux-gnu/lib64" | sudo tee /etc/ld.so.conf.d/gcc-${{ env.GCC_VERSION }}-x86_64.conf
             sudo ldconfig
-            export PATH="/usr/local/gcc-${{ env.GCC_VERSION }}/x86_64-linux-gnu/bin:/usr/local/gcc-${{ env.GCC_VERSION }}/aarch64-linux-gnu/bin:\$PATH"
-            ```
-
-            ### Option 2: Quick Install via `.deb` Package (Debian / Ubuntu)
-            ```bash
-            sudo apt-get update
-            sudo apt-get install -y ./gcc-${{ env.GCC_VERSION }}-toolchain_${{ env.GCC_VERSION }}-1_amd64.deb
-            source /etc/profile.d/gcc-${{ env.GCC_VERSION }}.sh
-            ```
-
-            ---
-
-            ### Option 3: Quick Install via `.tar.zst` Archive (Any Linux Distro)
-            ```bash
-            sudo tar --zstd -xf gcc-${{ env.GCC_VERSION }}-ubuntu24.04-x86_64-aarch64.tar.zst -C /usr/local
-            echo "/usr/local/gcc-${{ env.GCC_VERSION }}/x86_64-linux-gnu/lib64" | sudo tee /etc/ld.so.conf.d/gcc-${{ env.GCC_VERSION }}-x86_64.conf
-            sudo ldconfig
-            export PATH="/usr/local/gcc-${{ env.GCC_VERSION }}/x86_64-linux-gnu/bin:/usr/local/gcc-${{ env.GCC_VERSION }}/aarch64-linux-gnu/bin:\$PATH"
+            export PATH="/usr/local/gcc-${{ env.GCC_VERSION }}/x86_64-linux-gnu/bin:/usr/local/gcc-${{ env.GCC_VERSION }}/aarch64-linux-gnu/bin:${PATH}"
             ```
           files: |
             gcc-${{ env.GCC_VERSION }}-ubuntu24.04-x86_64-aarch64.tar.zst
