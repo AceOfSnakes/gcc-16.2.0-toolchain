@@ -159,7 +159,6 @@ jobs:
           context: .
           file: ./Dockerfile
           target: final
-          load: true
           push: true
           tags: ${{ steps.latest_check.outputs.docker_tags }}
           build-args: |
