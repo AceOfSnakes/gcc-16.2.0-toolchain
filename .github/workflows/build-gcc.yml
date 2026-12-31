@@ -161,9 +161,7 @@ jobs:
           target: final
           load: true
           push: true
-          tags: |
-            gcc-${{ env.GCC_VERSION }}-builder:latest
-            ${{ steps.latest_check.outputs.docker_tags }}
+          tags: ${{ steps.latest_check.outputs.docker_tags }}
           build-args: |
             GCC_VERSION=${{ env.GCC_VERSION }}
           cache-from: |
