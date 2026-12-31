@@ -167,7 +167,7 @@ jobs:
             type=registry,ref=ghcr.io/${{ env.REPO_LOWER }}/gcc-toolchain:cache-${{ env.GCC_VERSION }}-build-x86_64
             type=registry,ref=ghcr.io/${{ env.REPO_LOWER }}/gcc-toolchain:cache-${{ env.GCC_VERSION }}-build-aarch64
 
-    - name: Pull pushed image into local daemon for verification and packaging
+      - name: Pull pushed image into local daemon for verification and packaging
         run: |
           docker pull "ghcr.io/${REPO_LOWER}:${GCC_VERSION}"
           docker tag "ghcr.io/${REPO_LOWER}:${GCC_VERSION}" "gcc-${GCC_VERSION}-builder:latest"
