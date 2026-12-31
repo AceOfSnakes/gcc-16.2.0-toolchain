@@ -10,6 +10,11 @@ on:
         description: 'GCC version to build (e.g., 16.1.0 or 16.2.0)'
         required: true
         default: '16.2.0'
+      no_cache:
+        description: 'Force full rebuild without registry cache'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
